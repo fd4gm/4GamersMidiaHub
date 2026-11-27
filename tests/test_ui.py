@@ -29,6 +29,238 @@ def wait_until(predicate, timeout=12):
 
 
 class UiTests(unittest.TestCase):
+    def test_delete_category_reassigns_prompts_only_after_confirmation_and_save(self):
+        from midiahub.configuration import CategoriesEditor
+        from PyQt6.QtCore import Qt
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Settings(Path(folder) / 'settings.json')
+            settings.data['sfx_volume'] = 0
+            window = MainWindow(settings)
+            window.show()
+            failures = []
+            def edit():
+                dialog = APP.activeModalWidget()
+                try:
+                    categories = dialog.findChild(CategoriesEditor)
+                    row = next(i for i in range(categories.table.rowCount()) if categories.table.item(i, 0).data(Qt.ItemDataRole.UserRole) == 'motion')
+                    categories.table.setCurrentCell(row, 0)
+                    self.assertEqual(categories.prompt_count('motion'), 1)
+                    with patch.object(categories, 'confirm_removal', return_value=(False, 'other')):
+                        categories.remove.click()
+                    self.assertIn('motion', categories.values())
+                    with patch.object(categories, 'confirm_removal', return_value=(True, 'other')):
+                        categories.remove.click()
+                    motion = next(p for p in dialog.findChildren(PromptPage) if p.key == 'Motion')
+                    self.assertEqual(motion.category.currentData(), 'other')
+                    self.assertNotIn('motion', categories.values())
+                    self.assertIn('motion', settings.data['categories'])
+                    self.assertEqual(settings.data['template_meta']['Motion']['category'], 'motion')
+                    next(b for b in dialog.findChildren(QPushButton) if b.text() == 'Salvar configurações').click()
+                except Exception as exc:
+                    failures.append(exc)
+                    dialog.reject()
+            try:
+                original = settings.data['templates']['Motion']
+                QTimer.singleShot(0, edit)
+                window.configure('categories')
+                self.assertFalse(failures, str(failures))
+                loaded = Settings(settings.path).data
+                self.assertNotIn('motion', loaded['categories'])
+                self.assertEqual(loaded['template_meta']['Motion']['category'], 'other')
+                self.assertEqual(loaded['templates']['Motion'], original)
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_category_confirmation_and_last_category_guard(self):
+        from midiahub.configuration import CategoriesEditor
+        from PyQt6.QtWidgets import QComboBox
+        editor = CategoriesEditor({'a': 'Primeira', 'b': 'Segunda'})
+        editor.show()
+        failures = []
+        def confirm():
+            dialog = APP.activeModalWidget()
+            try:
+                choices = dialog.findChild(QComboBox)
+                self.assertEqual(choices.count(), 1)
+                self.assertEqual(choices.currentData(), 'b')
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == 'Excluir categoria').click()
+            except Exception as exc:
+                failures.append(exc)
+                dialog.reject()
+        try:
+            editor.table.setCurrentCell(0, 0)
+            editor.prompt_count = lambda key: 2
+            QTimer.singleShot(0, confirm)
+            editor.remove.click()
+            self.assertFalse(failures, str(failures))
+            self.assertEqual(editor.values(), {'b': 'Segunda'})
+            self.assertFalse(editor.remove.isEnabled())
+            editor.remove_selected()
+            self.assertEqual(editor.values(), {'b': 'Segunda'})
+        finally:
+            editor.close()
+
+    def test_prompt_categories_variables_and_order_persist(self):
+        from midiahub.configuration import VariablesEditor, CategoriesEditor
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Settings(Path(folder) / 'settings.json')
+            settings.data['sfx_volume'] = 0
+            window = MainWindow(settings)
+            window.show()
+            failures = []
+            def edit():
+                dialog = APP.activeModalWidget()
+                try:
+                    sections = dialog.findChild(QTabWidget, 'settingsSections')
+                    self.assertEqual(sections.currentWidget().property('sectionKey'), 'prompts')
+                    prompts = dialog.findChild(QTabWidget, 'promptTabs')
+                    motion = next(p for p in dialog.findChildren(PromptPage) if p.key == 'Motion')
+                    prompts.tabBar().moveTab(prompts.indexOf(motion), 0)
+                    variables = dialog.findChild(VariablesEditor)
+                    variables.add_row('assets_teste', folder)
+                    categories = dialog.findChild(CategoriesEditor)
+                    categories.add_row('extra', 'Elementos visuais')
+                    motion.category.setCurrentIndex(motion.category.findData('extra'))
+                    categories.table.item(categories.table.rowCount() - 1, 0).setText('Elementos e motion')
+                    self.assertEqual(motion.category.currentText(), 'Elementos e motion')
+                    motion.variables.setCurrentIndex(motion.variables.findData('assets_teste'))
+                    motion.text.clear()
+                    motion.insert_variable()
+                    self.assertEqual(motion.text.toPlainText(), '{assets_teste}')
+                    sections.tabBar().moveTab(sections.indexOf(variables), 0)
+                    next(b for b in dialog.findChildren(QPushButton) if b.text() == 'Salvar configurações').click()
+                except Exception as exc:
+                    failures.append(exc)
+                    dialog.reject()
+            try:
+                QTimer.singleShot(0, edit)
+                window.configure('prompts')
+                self.assertFalse(failures, str(failures))
+                loaded = Settings(settings.path).data
+                self.assertEqual(next(iter(loaded['templates'])), 'Motion')
+                self.assertEqual(loaded['variables']['assets_teste'], folder)
+                self.assertEqual(loaded['template_meta']['Motion']['category'], 'extra')
+                self.assertEqual(loaded['categories']['extra'], 'Elementos e motion')
+                self.assertEqual(loaded['settings_tab_order'][0], 'variables')
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_main_tab_reordering_keeps_navigation_and_survives_render(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / '26-11-25_Ads'
+            (root / 'Midia').mkdir(parents=True)
+            window = MainWindow(Settings(Path(folder) / 'settings.json'))
+            window.show()
+            try:
+                window.open_project(str(root))
+                wait_until(lambda: not window.busy)
+                window.tabs.tabBar().moveTab(1, 0)
+                self.assertEqual(window.tabs.currentWidget().property('pageKey'), 'organize')
+                next(b for b in window.findChildren(QPushButton) if b.text().startswith('Ir para os prompts')).click()
+                self.assertEqual(window.tabs.currentWidget().property('pageKey'), 'prompts')
+                window.render()
+                self.assertEqual(window.tabs.currentWidget().property('pageKey'), 'prompts')
+                self.assertEqual(window.tabs.widget(0).property('pageKey'), 'prompts')
+                self.assertEqual(Settings(window.settings.path).data['main_tab_order'], ['prompts', 'organize'])
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_two_tabs_and_direct_video_selection_without_monitor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / '26-11-25_Ads'
+            (root / 'Midia').mkdir(parents=True)
+            settings = Settings(Path(folder) / 'settings.json')
+            settings.data['sfx_volume'] = 0
+            window = MainWindow(settings)
+            window.show()
+            try:
+                window.open_project(str(root))
+                wait_until(lambda: not window.busy)
+                self.assertEqual(window.tabs.count(), 2)
+                self.assertFalse(hasattr(window, 'monitor'))
+                buttons = [b.text() for b in window.tabs.widget(1).findChildren(QPushButton)]
+                self.assertEqual(sum('Preparar prompt para edição' in t for t in buttons), 2)
+                self.assertTrue(any('Selecionar vídeo para Motion' in t for t in buttons))
+                self.assertTrue(any('Selecionar vídeo para Cortes' in t for t in buttons))
+                with patch('midiahub.ui.QFileDialog.getOpenFileNames', return_value=([], '')) as picker:
+                    window.export_dialog('Motion')
+                    picker.assert_called_once()
+                # The error dialog never calls the Windows warning message box.
+                def accept_error():
+                    for dialog in window.findChildren(QDialog):
+                        if dialog.isVisible():
+                            dialog.accept()
+                with patch.object(QMessageBox, 'warning') as native, patch.object(window.sounds, 'play') as sound:
+                    QTimer.singleShot(0, accept_error)
+                    window.error('Erro proposital de teste')
+                    native.assert_not_called()
+                    self.assertEqual([call.args[0] for call in sound.call_args_list], ['error'])
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_prompt_delete_confirmation_and_persistence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Settings(Path(folder) / 'settings.json')
+            settings.data['sfx_volume'] = 0
+            settings.data['templates']['custom_delete'] = '/test'
+            settings.data['template_meta']['custom_delete'] = dict(name='Teste', mode='export', destination='Teste')
+            window = MainWindow(settings)
+            window.show()
+            failures = []
+            def edit():
+                dialog = next(d for d in window.findChildren(QDialog) if d.isVisible())
+                try:
+                    for key in ('custom_delete', 'Motion'):
+                        page = next(p for p in dialog.findChildren(PromptPage) if p.key == key)
+                        remove = next(b for b in page.findChildren(QPushButton) if b.text() == 'Excluir página de prompt')
+                        with patch.object(window, 'confirm_prompt_delete', return_value=False):
+                            remove.click()
+                        self.assertIn(page, dialog.findChildren(PromptPage))
+                        with patch.object(window, 'confirm_prompt_delete', return_value=True):
+                            remove.click()
+                        self.assertNotIn(page, dialog.findChildren(PromptPage))
+                    next(b for b in dialog.findChildren(QPushButton) if b.text() == 'Salvar configurações').click()
+                except Exception as exc:
+                    failures.append(exc)
+                    dialog.reject()
+            try:
+                QTimer.singleShot(0, edit)
+                window.configure()
+                self.assertFalse(failures, str(failures))
+                loaded = Settings(settings.path)
+                for key in ('custom_delete', 'Motion'):
+                    self.assertNotIn(key, loaded.data['templates'])
+                    self.assertNotIn(key, loaded.data['template_meta'])
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_sound_fires_before_modal_button_handler(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = MainWindow(Settings(Path(folder) / 'settings.json'))
+            window.show()
+            dialog = QDialog(window)
+            from PyQt6.QtWidgets import QVBoxLayout
+            layout = QVBoxLayout(dialog)
+            control = QPushButton('Selecionar vídeo para Motion')
+            layout.addWidget(control)
+            order = []
+            control.clicked.connect(lambda: order.append('handler'))
+            dialog.show()
+            APP.processEvents()
+            try:
+                with patch.object(window.sounds, 'play', side_effect=lambda kind: order.append(kind)):
+                    control.click()
+                self.assertEqual(order, ['click', 'handler'])
+            finally:
+                dialog.close()
+                window.quitting = True
+                window.close()
+
     def test_remove_take_close_project_and_remove_recent(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / '26-11-25_Ads'
@@ -101,9 +333,39 @@ class UiTests(unittest.TestCase):
                 self.assertEqual(choice.currentText(), 'Legendas')
                 self.assertEqual(choice.currentData(), key)
                 self.assertEqual(loaded.data['sfx_volume'], 0)
-                with patch.object(window.sounds.player, 'play') as play:
+                with patch.object(window.sounds, 'send') as play:
                     window.sounds.play('click')
                     play.assert_not_called()
+            finally:
+                window.quitting = True
+                window.close()
+
+    def test_settings_preview_save_and_dialog_open_do_not_double_sound(self):
+        with tempfile.TemporaryDirectory() as folder:
+            window = MainWindow(Settings(Path(folder) / 'settings.json'))
+            window.show()
+            APP.processEvents()
+            errors = []
+            def inspect_dialog():
+                try:
+                    dialog = APP.activeModalWidget()
+                    APP.processEvents()
+                    preview = next(b for b in dialog.findChildren(QPushButton) if b.text() == 'Ouvir')
+                    save = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith('Salvar configura'))
+                    self.assertEqual(play.call_count, 0)
+                    preview.click()
+                    self.assertEqual([call.args[0] for call in play.call_args_list], ['select'])
+                    play.reset_mock()
+                    save.click()
+                    self.assertEqual([call.args[0] for call in play.call_args_list], ['success'])
+                except Exception as exc:
+                    errors.append(exc)
+                    APP.activeModalWidget().reject()
+            try:
+                with patch.object(window.sounds, 'play') as play:
+                    QTimer.singleShot(0, inspect_dialog)
+                    window.configure()
+                self.assertFalse(errors, str(errors))
             finally:
                 window.quitting = True
                 window.close()
@@ -159,10 +421,10 @@ class UiTests(unittest.TestCase):
                 card.controls['audio_focus'].setCurrentText('Rodrigo')
                 self.assertEqual(item['audio_focus'], 'Rodrigo')
                 self.assertTrue(card.field_boxes['camera'].isHidden())
-                window.tabs.setCurrentIndex(2)
+                window.tabs.setCurrentIndex(1)
                 window.add_take()
                 self.assertIs(window.tabs, tabs)
-                self.assertEqual(window.tabs.currentIndex(), 2)
+                self.assertEqual(window.tabs.currentIndex(), 1)
             finally:
                 window.quitting = True
                 window.close()

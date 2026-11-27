@@ -2,3 +2,4 @@ PyQt6==6.10.2
 PyQt6-Qt6==6.10.2
 PyQt6-sip==13.13.1
 watchdog==6.0.0
+pygame-ce==2.5.6

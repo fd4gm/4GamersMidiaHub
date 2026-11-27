@@ -35,10 +35,19 @@ class Settings:
             self.data.update(loaded)
         self.data.setdefault('sfx_volume', 35)
         self.data.setdefault('template_meta', {})
+        self.data.setdefault('variables', {
+            'biblioteca': r'C:\Users\4Gamers\Nextcloud\4Gamers\Midias\Biblioteca',
+            'exports_gerais': r'C:\Users\4Gamers\Nextcloud\4Gamers\Midias\Exports',
+            'ferramentas': r'C:\Users\4Gamers\Nextcloud\4Gamers\Midias\Projetos\_ferramentas'})
+        self.data.setdefault('categories', {'editing': 'Edição', 'motion': 'Motion', 'cuts': 'Cortes', 'other': 'Outros'})
+        self.data.setdefault('main_tab_order', ['organize', 'prompts'])
         for key in self.data['templates']:
             self.data['template_meta'].setdefault(key, {
                 'name': key, 'mode': 'initial' if key in ('Anúncios', 'Outros vídeos') else 'export',
                 'destination': {'Anúncios': 'CorteAuto', 'Outros vídeos': 'CorteAuto', 'Motion': 'ClaudeMotion', 'Cortes': 'MelhoresCortes'}.get(key, 'ResultadosClaude')})
+            meta = self.data['template_meta'][key]
+            category = {'Motion': 'motion', 'Cortes': 'cuts'}.get(key, 'editing' if meta['mode'] == 'initial' else 'other')
+            meta.setdefault('category', category if category in self.data['categories'] else next(iter(self.data['categories']), 'other'))
 
     def save(self):
         atomic_json(self.path, self.data)

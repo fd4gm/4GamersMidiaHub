@@ -60,14 +60,20 @@ def main():
         window.grab().save(str(output))
         if '--views' in sys.argv:
             from PyQt6.QtCore import QTimer
-            from PyQt6.QtWidgets import QDialog
+            from PyQt6.QtWidgets import QDialog, QTabWidget
             def capture_config():
                 dialog = window.findChildren(QDialog)[-1]
                 dialog.grab().save(str(output.with_stem(output.stem + '-config')))
+                sections = dialog.findChild(QTabWidget, 'settingsSections')
+                for i in range(sections.count()):
+                    sections.setCurrentIndex(i)
+                    app.processEvents()
+                    key = sections.widget(i).property('sectionKey')
+                    dialog.grab().save(str(output.with_stem(output.stem + '-settings-' + key)))
                 dialog.reject()
             QTimer.singleShot(100, capture_config)
             window.configure()
-            for index, name in [(1, 'edition'), (2, 'motion')]:
+            for index, name in [(1, 'prompts')]:
                 window.tabs.setCurrentIndex(index)
                 app.processEvents()
                 window.grab().save(str(output.with_stem(output.stem + '-' + name)))

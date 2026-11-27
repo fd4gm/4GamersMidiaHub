@@ -8,23 +8,26 @@ from PyQt6.QtGui import QAction, QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QLineEdit, QPlainTextEdit, QFileDialog, QMessageBox,
     QScrollArea, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
-    QDialogButtonBox, QFormLayout, QTabWidget, QCheckBox, QSystemTrayIcon, QMenu, QInputDialog, QFrame, QSlider)
+    QDialogButtonBox, QFormLayout, QTabWidget, QCheckBox, QSystemTrayIcon, QMenu, QInputDialog, QFrame, QSlider, QGridLayout)
 from .settings import Settings
 from .storage import ProjectStore, atomic_json
 from .names import proposed
 from .files import scan, media_path, plan, execute, rollback, available
 from .prompts import prepare
-from .monitor import OutputMonitor
 from .sounds import UiSounds
 from .prompt_pages import PromptPage, new_prompt_key
+from .configuration import VariablesEditor, CategoriesEditor
+from .prompt_variables import BUILTINS, validate_template
+from . import __version__
 
 
 from .theme import STYLE
 from .organizer import Organizer, label, ElidedLabel
 
 
-def button(text, action, primary=False):
+def button(text, action, primary=False, sound='click'):
     widget = QPushButton(text)
+    widget.setProperty('hubSound', sound)
     if primary:
         widget.setObjectName('primary')
     widget.clicked.connect(action)
@@ -67,10 +70,7 @@ class MainWindow(QMainWindow):
         self.busy, self.quitting, self.paused = False, False, False
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
-        self.monitor = OutputMonitor()
-        self.monitor.detected.connect(self.detected)
-        self.monitor.failed.connect(lambda message: self.statusBar().showMessage(message))
-        self.setWindowTitle('4Gamers • Mídia Hub')
+        self.setWindowTitle('4Gamers • Mídia Hub ' + __version__)
         self.resize(1360, 900)
         self.setMinimumSize(1050, 650)
         pixmap = QPixmap(32, 32)
@@ -82,10 +82,6 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         menu = QMenu()
         menu.addAction('Abrir', self.showNormal)
-        self.pause_action = QAction('Pausar monitoramento', self)
-        self.pause_action.setCheckable(True)
-        self.pause_action.toggled.connect(self.pause_monitor)
-        menu.addAction(self.pause_action)
         menu.addAction('Sair', self.quit_app)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.showNormal() if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
@@ -95,7 +91,20 @@ class MainWindow(QMainWindow):
 
     def error(self, message):
         self.sounds.play('error')
-        QMessageBox.warning(self, 'Não foi possível concluir', message)
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Não foi possível concluir')
+        dialog.setProperty('hubSilentOpen', True)
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
+        layout.addWidget(label('Vamos ajustar um detalhe', 'sectionTitle'))
+        text = label(message)
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(text)
+        layout.addWidget(button('Entendi', dialog.accept, True))
+        dialog.exec()
 
     def work(self, action, done):
         if self.busy:
@@ -147,17 +156,14 @@ class MainWindow(QMainWindow):
             return
         if not self.save():
             return
-        self.monitor.stop()
         self.store.close()
         self.store, self.state = None, None
         self.render()
-        self.sounds.play('open')
 
     def remove_recent(self, path):
         self.settings.data['recent'] = [p for p in self.settings.data['recent'] if p != path]
         self.settings.save()
         self.render()
-        self.sounds.play('remove')
 
     def template_name(self, key):
         return self.settings.data['template_meta'].get(key, {}).get('name', key)
@@ -167,14 +173,11 @@ class MainWindow(QMainWindow):
         for key in self.settings.data['templates']:
             if self.settings.data['template_meta'][key]['mode'] == mode:
                 control.addItem(self.template_name(key), key)
-        if current and control.findData(current) < 0:
-            control.addItem(self.template_name(current), current)
-        if current:
+        if current and control.findData(current) >= 0:
             control.setCurrentIndex(control.findData(current))
         return control
 
     def open_project(self, path):
-        self.monitor.stop()
         if self.store:
             self.store.close()
             self.store = None
@@ -205,12 +208,11 @@ class MainWindow(QMainWindow):
             self.settings.data['recent'] = [str(self.store.root)] + [p for p in recent if p != str(self.store.root)][:7]
             self.settings.save()
             self.render()
-            self.restart_monitor()
         self.work(load, loaded)
 
     def render(self):
         # Rebuild only for project/flow changes, never for a clip transfer.
-        active = self.tabs.currentIndex() if getattr(self, 'tabs', None) else 0
+        active = self.tabs.currentWidget().property('pageKey') if getattr(self, 'tabs', None) else 'organize'
         self.setUpdatesEnabled(False)
         try:
             self._render(active)
@@ -278,10 +280,7 @@ class MainWindow(QMainWindow):
             names.addWidget(label(self.store.root.name, 'sectionTitle'))
             names.addWidget(ElidedLabel(str(self.store.root), 'muted'))
             info.addLayout(names, 1)
-            info.addWidget(label('Perfil da edição'))
-            profile = self.template_choices('initial', self.state['profile'])
-            profile.currentIndexChanged.connect(lambda _: self.change_profile(profile.currentData()))
-            info.addWidget(profile)
+            info.addWidget(label('Arquivos preservados · alterações salvas localmente', 'saved'))
             layout.addWidget(project)
             journal_path = self.store.folder / 'rename.json'
             pending = journal_path.exists() and json.loads(journal_path.read_text(encoding='utf-8'))['status'] in ('running', 'renamed', 'rolling_back', 'rolled_back')
@@ -291,10 +290,18 @@ class MainWindow(QMainWindow):
             else:
                 self.tabs = QTabWidget()
                 self.tabs.tabBar().setExpanding(True)
-                self.tabs.addTab(self.organize_page(), '01   Organizar mídias')
-                self.tabs.addTab(self.workflow_page(), '02   Edição / Premiere')
-                self.tabs.addTab(self.exports_page(), '03   Motion / Cortes')
-                self.tabs.setCurrentIndex(min(active, 2))
+                self.tabs.setMovable(True)
+                organize = self.organize_page()
+                prompts = self.prompts_page()
+                organize.setProperty('pageKey', 'organize')
+                prompts.setProperty('pageKey', 'prompts')
+                pages = {'organize': (organize, 'Organizar mídias'), 'prompts': (prompts, 'Preparar no Claude')}
+                order = list(dict.fromkeys(self.settings.data['main_tab_order'] + list(pages)))
+                for key in order:
+                    if key in pages:
+                        self.tabs.addTab(*pages[key])
+                self.tabs.setCurrentWidget(pages.get(active, pages['organize'])[0])
+                self.tabs.tabBar().tabMoved.connect(self.save_tab_order)
                 layout.addWidget(self.tabs, 1)
                 footer = QFrame()
                 footer.setObjectName('footer')
@@ -303,14 +310,26 @@ class MainWindow(QMainWindow):
                 self.counter = label('')
                 foot.addWidget(self.counter)
                 foot.addStretch()
-                foot.addWidget(button('Exportação concluída', self.export_dialog))
+                next_step = button('Ir para os prompts  →', lambda: self.tabs.setCurrentWidget(prompts))
+                foot.addWidget(next_step)
+                self.tabs.currentChanged.connect(lambda _: next_step.setVisible(self.tabs.currentWidget() is organize))
+                next_step.setVisible(self.tabs.currentWidget() is organize)
                 self.review_button = button('Revisar nomes  →', self.review, True)
                 foot.addWidget(self.review_button)
-                self.tabs.currentChanged.connect(lambda index: self.review_button.setVisible(index == 0))
-                self.review_button.setVisible(self.tabs.currentIndex() == 0)
+                self.tabs.currentChanged.connect(lambda _: self.review_button.setVisible(self.tabs.currentWidget() is organize))
+                self.review_button.setVisible(self.tabs.currentWidget() is organize)
                 layout.addWidget(footer)
+                self.tabs.currentChanged.connect(lambda _: footer.setVisible(self.tabs.currentWidget() is organize))
+                footer.setVisible(self.tabs.currentWidget() is organize)
                 self.update_counter()
         self.setCentralWidget(page)
+
+    def save_tab_order(self, *_):
+        self.settings.data['main_tab_order'] = [self.tabs.widget(i).property('pageKey') for i in range(self.tabs.count())]
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.error(str(exc))
 
     def update_counter(self):
         assigned = sum(m['take'] is not None and not m['ignored'] for m in self.state['media'])
@@ -361,7 +380,6 @@ class MainWindow(QMainWindow):
             self.render()
             return
         self.refresh_organizer()
-        self.sounds.play('remove')
 
     def select_media(self, take):
         paths, _ = QFileDialog.getOpenFileNames(self, 'Selecionar mídias do take', str(self.store.root / 'Midia'), 'Mídias (*.mp4 *.mov *.mxf *.avi *.mkv *.mts *.m2ts *.wav *.mp3 *.m4a *.aac *.flac *.aiff *.ogg)')
@@ -442,95 +460,75 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, 'Desfazer nomes', 'Restaurar os nomes anteriores? Isso também pode afetar vínculos no Premiere.') == QMessageBox.StandardButton.Yes:
             self.recover()
 
-    def workflow_page(self):
+    def prepare_initial(self, key):
+        self.state['profile'] = key
+        if self.save():
+            self.prepare_prompt('initial')
+
+    def prompts_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 18, 0, 0)
         layout.setSpacing(12)
-        layout.addWidget(label('PRÓXIMA ETAPA', 'eyebrow'))
-        layout.addWidget(label('Da organização à edição', 'hero'))
-        layout.addWidget(label('Prepare a edição no Claude e traga a timeline para o Premiere.'))
-        for number, title, description, actions in [
-            ('01', 'Preparar a edição', 'Revise o prompt e copie para o Claude com acesso ao plugin e à pasta.',
-             [('Preparar prompt  →', lambda: self.prepare_prompt('initial'), True), ('Abrir pasta', lambda: self.open_folder(self.store.root), False)]),
-            ('02', 'Revisar no Premiere', 'Selecione o resultado gerado. Importe e confira a timeline no Premiere.',
-             [('Selecionar timeline', self.select_result, False), ('Já importei no Premiere', self.mark_imported, False)])]:
-            panel = QFrame()
-            panel.setObjectName('panel')
-            row = QHBoxLayout(panel)
-            row.setContentsMargins(20, 20, 20, 20)
-            row.setSpacing(16)
-            row.addWidget(label(number, 'badge'))
-            text = QVBoxLayout()
-            text.addWidget(label(title, 'sectionTitle'))
-            hint = label(description)
-            hint.setWordWrap(True)
-            text.addWidget(hint)
-            row.addLayout(text, 1)
-            for caption, callback, primary in actions:
-                row.addWidget(button(caption, callback, primary))
-            layout.addWidget(panel)
-        layout.addWidget(label('Etapa atual: ' + self.state['stage'], 'saved'))
-        layout.addWidget(label('SOLICITAÇÕES RECENTES', 'eyebrow'))
+        heading = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(3)
+        titles.addWidget(label('SEU PRÓXIMO PASSO', 'eyebrow'))
+        titles.addWidget(label('O que vamos criar?', 'hero'))
+        titles.addWidget(label('Escolha uma ação, revise o pedido e copie para o Claude.'))
+        heading.addLayout(titles, 1)
+        heading.addWidget(button('Gerenciar prompts', lambda: self.configure('prompts')))
+        layout.addLayout(heading)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        content = QWidget()
-        requests = QVBoxLayout(content)
-        requests.setContentsMargins(0, 0, 8, 0)
-        requests.setSpacing(8)
-        if not self.state['runs']:
-            requests.addWidget(label('Nenhuma solicitação ainda. Comece preparando o prompt da edição.'))
-        for run in self.state['runs'][-8:][::-1]:
-            panel = QFrame()
-            panel.setObjectName('panel')
-            row = QHBoxLayout(panel)
-            row.setContentsMargins(16, 12, 16, 12)
-            row.addWidget(label(run.get('template_name', 'Edição inicial' if run['kind'] == 'initial' else self.template_name(run['kind'])), 'sectionTitle'))
-            row.addWidget(label(run['status'], 'badge'))
-            row.addStretch()
-            row.addWidget(button('Ver prompt', lambda checked=False, r=run: self.prompt_dialog(r)))
-            row.addWidget(button('Saída', lambda checked=False, r=run: self.open_folder(self.store.root / r['output'])))
-            panel.setToolTip(run['id'])
-            requests.addWidget(panel)
-        requests.addStretch()
-        scroll.setWidget(content)
+        body = QWidget()
+        sections = QVBoxLayout(body)
+        sections.setContentsMargins(0, 8, 8, 8)
+        sections.setSpacing(10)
+        for category, title in self.settings.data['categories'].items():
+            keys = [key for key in self.settings.data['templates'] if self.settings.data['template_meta'][key].get('category', 'other') == category]
+            if not keys:
+                continue
+            sections.addWidget(label(title, 'sectionTitle'))
+            grid = QGridLayout()
+            grid.setSpacing(14)
+            for index, key in enumerate(keys):
+                mode = self.settings.data['template_meta'][key]['mode']
+                panel = QFrame()
+                panel.setObjectName('panel')
+                box = QVBoxLayout(panel)
+                box.setContentsMargins(20, 18, 20, 18)
+                box.setSpacing(9)
+                box.addWidget(label('MÍDIAS DOS TAKES' if mode == 'initial' else 'VÍDEO EXPORTADO', 'eyebrow'))
+                name = label(self.template_name(key), 'sectionTitle')
+                name.setWordWrap(True)
+                box.addWidget(name)
+                description = ('Prepare a edição com as gravações classificadas deste projeto.' if mode == 'initial' else
+                               'Motion em elementos específicos ou no vídeo inteiro.' if key == 'Motion' else
+                               'Gere novos cortes a partir do vídeo finalizado.' if key == 'Cortes' else
+                               'Selecione o vídeo e inclua as instruções para este prompt.')
+                hint = label(description)
+                hint.setWordWrap(True)
+                box.addWidget(hint)
+                box.addStretch()
+                if mode == 'initial':
+                    control = button('Preparar prompt para edição  →', lambda checked=False, k=key: self.prepare_initial(k), True)
+                else:
+                    control = button('Selecionar vídeo para ' + self.template_name(key) + '  →', lambda checked=False, k=key: self.export_dialog(k), True)
+                control.setToolTip(control.text())
+                box.addWidget(control)
+                grid.addWidget(panel, index // 2, index % 2)
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            sections.addLayout(grid)
+        if not self.settings.data['templates']:
+            sections.addWidget(label('Você ainda não tem prompts. Adicione o primeiro em Gerenciar prompts.'))
+        sections.addStretch()
+        scroll.setWidget(body)
         layout.addWidget(scroll, 1)
-        layout.addWidget(label('Modo assistido · copiar o prompt não envia arquivos. Revise cada saída antes de usar.'))
-        return page
-
-    def exports_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 18, 0, 0)
-        layout.setSpacing(14)
-        layout.addWidget(label('DEPOIS DO RENDER', 'eyebrow'))
-        layout.addWidget(label('Seu vídeo pode ir além.', 'hero'))
-        layout.addWidget(label('Escolha o que criar a partir da exportação finalizada no Premiere.'))
-        options = QHBoxLayout()
-        options.setSpacing(16)
-        for kind, title, description, detail in [
-            ('Motion', 'Dê movimento à sua edição', 'Aplique motion em elementos específicos ou no vídeo inteiro.', '16:9, 9:16 ou ambos · você define o escopo'),
-            ('Cortes', 'Transforme em novos cortes', 'Selecione as exportações e descreva os cortes que deseja gerar.', '16:9, 9:16 ou ambos · a partir do vídeo pronto')]:
-            panel = QFrame()
-            panel.setObjectName('panel')
-            box = QVBoxLayout(panel)
-            box.setContentsMargins(24, 24, 24, 24)
-            box.setSpacing(16)
-            box.addWidget(label(self.template_name(kind).upper(), 'eyebrow'))
-            box.addWidget(label(title, 'sectionTitle'))
-            hint = label(description)
-            hint.setWordWrap(True)
-            box.addWidget(hint)
-            box.addWidget(label(detail))
-            box.addSpacing(8)
-            box.addWidget(button('Selecionar vídeo para ' + self.template_name(kind) + '  →', lambda checked=False, k=kind: self.export_dialog(k), True))
-            options.addWidget(panel, 1)
-        layout.addLayout(options)
-        for key, meta in self.settings.data['template_meta'].items():
-            if meta['mode'] == 'export' and key not in ('Motion', 'Cortes'):
-                layout.addWidget(button('Selecionar vídeo para ' + meta['name'] + '  →', lambda checked=False, k=key: self.export_dialog(k)))
-        layout.addWidget(label('A renderização precisa estar concluída. Você revisa o pedido antes de copiar para o Claude.'))
-        layout.addStretch()
+        note = label('Você controla o envio: copie o texto e cole no Claude com acesso ao plugin e às pastas.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
         return page
 
     def prepare_prompt(self, kind, exports=None, extra=''):
@@ -568,19 +566,22 @@ class MainWindow(QMainWindow):
                 self.error('O prompt não pode ficar vazio.')
                 return
             run['prompt'] = edit.toPlainText()
-            run['status'] = 'Aguardando ação no Claude'
+            run['status'] = 'Prompt copiado'
             self.state['stage'] = 'Edição inicial' if run['kind'] == 'initial' else 'Motion / Cortes'
             if self.save():
                 QApplication.clipboard().setText(run['prompt'])
                 self.sounds.play('success')
-                self.restart_monitor()
                 dialog.accept()
-        layout.addWidget(button('Copiar prompt e acompanhar a pasta de saída', copy_prompt, True))
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button('Voltar', dialog.reject))
+        actions.addWidget(button('Copiar prompt para o Claude', copy_prompt, True, sound='none'))
+        layout.addLayout(actions)
         dialog.exec()
 
     def export_dialog(self, default_kind=None):
         dialog = QDialog(self)
-        dialog.setWindowTitle('Exportação concluída • Motion / Cortes')
+        dialog.setWindowTitle('Selecionar vídeo • ' + self.template_name(default_kind) if isinstance(default_kind, str) else 'Selecionar vídeo')
         dialog.resize(880, 620)
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel('Confirme o término da renderização no Premiere e selecione apenas as versões desejadas.'))
@@ -600,6 +601,9 @@ class MainWindow(QMainWindow):
                     table.setItem(row, col, QTableWidgetItem(value))
         def select():
             paths, _ = QFileDialog.getOpenFileNames(dialog, 'Selecionar exportações finalizadas', str(self.store.root / 'Exports'), 'Vídeos (*.mp4 *.mov *.mxf *.mkv *.avi)')
+            if not paths and not selected:
+                dialog.reject()
+                return
             selected.extend(p for p in paths if p not in selected)
             try:
                 rebuild()
@@ -645,51 +649,13 @@ class MainWindow(QMainWindow):
                 extra += f'Aplicar motion em: {scope.currentText()}.\n'
             extra += instructions.toPlainText()
             self.prepare_prompt(kind.currentData(), selected, extra)
-        layout.addWidget(button('Preparar no Claude • revisar prompt', submit, True))
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button('Cancelar', dialog.reject))
+        actions.addWidget(button('Revisar prompt  →', submit, True))
+        layout.addLayout(actions)
+        QTimer.singleShot(0, select)
         dialog.exec()
-
-    def select_result(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, 'Selecionar resultado para revisar no Premiere', str(self.store.root / self.state['destinations']['initial']))
-        if paths:
-            runs = [r for r in self.state['runs'] if r['kind'] == 'initial']
-            if runs:
-                runs[-1]['results'] = list(dict.fromkeys(runs[-1]['results'] + paths))
-                runs[-1]['status'] = 'Saída detectada'
-            self.state['selected_timeline'] = paths
-            self.state['stage'] = 'Revisar resultado no Premiere'
-            self.save()
-            self.render()
-
-    def mark_imported(self):
-        if QMessageBox.question(self, 'Importação manual', 'Você já importou e verificou a timeline no Premiere?') == QMessageBox.StandardButton.Yes:
-            self.state['stage'] = 'Exportação'
-            self.save()
-            self.render()
-
-    def detected(self, run_id, path):
-        if self.busy:
-            QTimer.singleShot(500, lambda: self.detected(run_id, path))
-            return
-        if not self.state:
-            return
-        for run in self.state['runs']:
-            if run['id'] == run_id and path not in run['results']:
-                run['results'].append(path)
-                run['status'] = 'Saída detectada'
-                self.save()
-                message = 'Saída detectada — revisar para importar no Premiere' if run['kind'] == 'initial' else 'Saída detectada — revise o resultado do plugin'
-                self.statusBar().showMessage(message)
-                self.tray.showMessage('4Gamers Mídia Hub', message)
-                self.sounds.play('notify')
-
-    def restart_monitor(self):
-        if self.store and not self.paused:
-            self.monitor.start(copy.deepcopy(self.state['runs']), self.store.root)
-
-    def pause_monitor(self, paused):
-        self.paused = paused
-        self.monitor.stop() if paused else self.restart_monitor()
-        self.statusBar().showMessage('Monitoramento pausado' if paused else 'Monitoramento ativo')
 
     def open_folder(self, path):
         try:
@@ -697,13 +663,15 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.error(str(exc))
 
-    def configure(self):
+    def configure(self, section='general'):
         dialog = QDialog(self)
         dialog.setWindowTitle('Configurações')
-        dialog.resize(850, 700)
+        dialog.resize(1000, 780)
         layout = QVBoxLayout(dialog)
         tabs = QTabWidget()
         tabs.setUsesScrollButtons(True)
+        tabs.setMovable(True)
+        tabs.setObjectName('settingsSections')
         general = QWidget()
         form = QFormLayout(general)
         fields = {}
@@ -724,9 +692,13 @@ class MainWindow(QMainWindow):
         volume_text = QLabel(f'{volume.value()}%')
         volume_row.addWidget(volume, 1)
         volume_row.addWidget(volume_text)
-        volume_row.addWidget(button('Ouvir', lambda: self.sounds.play('select')))
+        volume_row.addWidget(button('Ouvir', lambda: self.sounds.play('select'), sound='none'))
         volume.valueChanged.connect(lambda value: (self.sounds.set_volume(value), volume_text.setText(f'{value}%')))
         form.addRow('Volume SFX • 0 = mudo', volume_row)
+        if self.sounds.audio_error:
+            warning = QLabel('Áudio indisponível: ' + self.sounds.audio_error)
+            warning.setWordWrap(True)
+            form.addRow(warning)
         destinations = {}
         if self.state:
             for key, value in self.state['destinations'].items():
@@ -734,12 +706,40 @@ class MainWindow(QMainWindow):
                 destinations[key] = edit
                 form.addRow('Destino ' + key, edit)
         tabs.addTab(general, 'Geral')
+        general.setProperty('sectionKey', 'general')
+        variables = VariablesEditor(self.settings.data['variables'])
+        variables.setProperty('sectionKey', 'variables')
+        tabs.addTab(variables, 'Caminhos e variáveis')
+        prompt_workspace = QWidget()
+        prompt_workspace.setProperty('sectionKey', 'prompts')
+        prompt_layout = QVBoxLayout(prompt_workspace)
+        prompt_layout.addWidget(QLabel('PROMPTS DO CLAUDE'))
+        prompt_layout.addWidget(QLabel('Arraste as abas para ordenar os prompts e seus cards. As alterações são aplicadas ao salvar.'))
+        prompt_tabs = QTabWidget()
+        prompt_tabs.setObjectName('promptTabs')
+        prompt_tabs.setMovable(True)
+        prompt_tabs.setUsesScrollButtons(True)
+        prompt_layout.addWidget(prompt_tabs, 1)
+        tabs.addTab(prompt_workspace, 'Prompts')
+        categories = CategoriesEditor(self.settings.data['categories'])
+        categories.setProperty('sectionKey', 'categories')
+        tabs.addTab(categories, 'Categorias')
         templates = {}
         def add_page(key, text, meta):
-            page = PromptPage(key, text, meta, tabs)
+            page = PromptPage(key, text, meta, prompt_tabs, categories.values(False), variables.values(False))
             templates[key] = page
-            tabs.addTab(page, meta['name'])
+            prompt_tabs.addTab(page, meta['name'])
+            page.remove_requested.connect(remove_page)
             return page
+        def remove_page(key):
+            page = templates[key]
+            if not self.confirm_prompt_delete(page.name.text().strip() or 'Sem nome'):
+                return
+            prompt_tabs.removeTab(prompt_tabs.indexOf(page))
+            templates.pop(key)
+            page.setParent(None)
+            page.deleteLater()
+            self.sounds.play('remove')
         for key, value in self.settings.data['templates'].items():
             add_page(key, value, self.settings.data['template_meta'][key])
         def new_page():
@@ -752,9 +752,24 @@ class MainWindow(QMainWindow):
                 return
             key = new_prompt_key()
             page = add_page(key, '', {'name': name, 'mode': 'export', 'destination': 'ResultadosClaude/' + key})
-            tabs.setCurrentWidget(page)
-        form.addRow('Prompts do Claude', button('+ Adicionar página de prompt', new_page))
-        form.addRow(QLabel('Para renomear, abra a aba do prompt e edite “Nome da página”.\nEscolha se a nova página usa os takes ou um vídeo já exportado.'))
+            tabs.setCurrentWidget(prompt_workspace)
+            prompt_tabs.setCurrentWidget(page)
+        prompt_layout.insertWidget(2, button('+ Adicionar página de prompt', new_page))
+        categories.prompt_count = lambda key: sum(page.category.currentData() == key for page in templates.values())
+        def reassign_category(source, destination):
+            for page in templates.values():
+                if page.category.currentData() == source:
+                    page.category.setCurrentIndex(page.category.findData(destination))
+        categories.reassign_requested.connect(reassign_category)
+        categories.changed.connect(lambda: [page.set_categories(categories.values(False)) for page in templates.values()])
+        variables.changed.connect(lambda: [page.set_variables(variables.values(False)) for page in templates.values()])
+        order = self.settings.data.get('settings_tab_order', ['general', 'variables', 'prompts', 'categories'])
+        for position, key in enumerate(order):
+            index = next((i for i in range(tabs.count()) if tabs.widget(i).property('sectionKey') == key), -1)
+            if index >= 0:
+                tabs.tabBar().moveTab(index, position)
+        target = next((tabs.widget(i) for i in range(tabs.count()) if tabs.widget(i).property('sectionKey') == section), general)
+        tabs.setCurrentWidget(target)
         layout.addWidget(tabs)
         def save_settings():
             from .names import valid_component
@@ -772,7 +787,17 @@ class MainWindow(QMainWindow):
                             if '_' in value or '-' in value:
                                 raise ValueError('Não use hífen ou underscore nas opções.')
                         data[key] = values
-                values = {key: page.values() for key, page in templates.items()}
+                data['variables'] = variables.values()
+                data['categories'] = categories.values()
+                pages = [prompt_tabs.widget(i) for i in range(prompt_tabs.count())]
+                values = {page.key: page.values() for page in pages}
+                for text, meta in values.values():
+                    try:
+                        validate_template(text, set(BUILTINS) | set(data['variables']))
+                        validate_template(meta['destination'], set(data['variables']) | {'projeto', 'pasta_projeto', 'pasta_midia'})
+                    except ValueError as exc:
+                        raise ValueError(f"Prompt {meta['name']}: {exc}") from exc
+                data['settings_tab_order'] = [tabs.widget(i).property('sectionKey') for i in range(tabs.count())]
                 names = [meta['name'].casefold() for _, meta in values.values()]
                 if len(set(names)) != len(names):
                     raise ValueError('Cada página de prompt precisa ter um nome diferente.')
@@ -794,9 +819,34 @@ class MainWindow(QMainWindow):
                 self.sounds.play('success')
             except Exception as exc:
                 self.error(str(exc))
-        layout.addWidget(button('Salvar configurações', save_settings, True))
+        actions = QHBoxLayout()
+        actions.addWidget(QLabel('Alterações e exclusões são aplicadas ao salvar.'))
+        actions.addStretch()
+        actions.addWidget(button('Cancelar', dialog.reject))
+        actions.addWidget(button('Salvar configurações', save_settings, True, sound='none'))
+        layout.addLayout(actions)
         dialog.exec()
         self.sounds.set_volume(self.settings.data['sfx_volume'])
+
+    def confirm_prompt_delete(self, name):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Excluir página de prompt')
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
+        layout.addWidget(label('Excluir este prompt?', 'sectionTitle'))
+        text = label(f'A página “{name}” será removida ao salvar as configurações.\nOs arquivos do projeto e os pedidos já preparados serão preservados.')
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        actions = QHBoxLayout()
+        cancel = button('Cancelar', dialog.reject)
+        cancel.setDefault(True)
+        actions.addWidget(cancel)
+        remove = button('Excluir página', dialog.accept, sound='none')
+        remove.setObjectName('danger')
+        actions.addWidget(remove)
+        layout.addLayout(actions)
+        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def quit_app(self):
         self.quitting = True
@@ -809,10 +859,9 @@ class MainWindow(QMainWindow):
             return
         if self.settings.data['tray'] and not self.quitting and self.tray.isVisible():
             self.hide()
-            self.tray.showMessage('Mídia Hub continua aberto', 'Use Abrir ou Sair no ícone da bandeja. O monitoramento continua ativo.')
+            self.tray.showMessage('Mídia Hub continua aberto', 'Use Abrir ou Sair no ícone da bandeja. Seus projetos continuam disponíveis.')
             event.ignore()
             return
-        self.monitor.stop()
         self.sounds.close()
         if self.store:
             self.store.close()

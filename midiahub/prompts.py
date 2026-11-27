@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .files import available, media_path
 from .storage import atomic_json
+from .prompt_variables import BUILTINS, validate_template, validate_variables
 
 
 def prepare(root, state, settings, kind='initial', exports=None, extra=''):
@@ -14,7 +15,13 @@ def prepare(root, state, settings, kind='initial', exports=None, extra=''):
     template_key = state['profile'] if kind == 'initial' else kind
     metadata = settings.get('template_meta', {}).get(template_key, {})
     destination_key = template_key if kind == 'initial' and template_key not in ('Anúncios', 'Outros vídeos') else kind
-    output = Path(state['destinations'].get(destination_key, metadata.get('destination', 'ResultadosClaude')))
+    custom = settings.get('variables', {})
+    validate_variables(custom)
+    validate_template(template, set(BUILTINS) | set(custom))
+    destination = state['destinations'].get(destination_key, metadata.get('destination', 'ResultadosClaude'))
+    path_variables = dict(custom, projeto=root.name, pasta_projeto=str(root), pasta_midia=str(root / 'Midia'))
+    validate_template(destination, set(path_variables))
+    output = Path(destination.format_map(path_variables))
     output = output if output.is_absolute() else root / output
     # Separate every request to preserve previous outputs.
     output = output / run_id
@@ -36,7 +43,7 @@ def prepare(root, state, settings, kind='initial', exports=None, extra=''):
             path = Path(file).resolve()
             available(path)
             manifest.append({'path': str(path)})
-    variables = dict(projeto=root.name, pasta_projeto=str(root), pasta_midia=str(root / 'Midia'),
+    variables = dict(custom, projeto=root.name, pasta_projeto=str(root), pasta_midia=str(root / 'Midia'),
                      pasta_saida=str(output), manifesto=str(manifest_path),
                      arquivos_selecionados='\n'.join(x['path'] for x in manifest), instrucoes_adicionais=extra)
     try:

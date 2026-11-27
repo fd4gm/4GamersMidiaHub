@@ -1,47 +1,62 @@
-# Validação — 26/11/2026
+﻿# Validação — 27/11/2026
 
-Ambiente: Windows, Python 3.12.14, PyQt6/Qt 6.10.2, PyQt6-sip 13.13.1 e Watchdog 6.0.0.
+Ambiente: Windows, Python 3.12.14, PyQt6/Qt 6.10.2, pygame-ce 2.5.6 (SDL), Watchdog 6.0.0.
 
-## Testes executados
+## Resultado atual
 
-17 testes automatizados aprovados após a revisão de UX e as ações de projetos/prompts/SFX. `pip check` não encontrou dependências incompatíveis na instalação. Diagnósticos do editor não apontaram erros.
+27 testes automatizados aprovados. `pip check` sem dependências incompatíveis; diagnósticos do editor sem erros. A configuração de prompts, variáveis e categorias foi renderizada em Qt offscreen e inspecionada.
 
-As novas verificações cobrem remoção e cancelamento de remoção de take com mídias, preservação de arquivos, liberação da trava ao fechar o projeto, remoção persistente dos recentes, criação/renomeação de páginas de prompt, geração com identificadores estáveis e volume zero sem reprodução. Os sete SFX WAV/MP3/FLAC foram decodificados integralmente pelo Qt sem saída de áudio, usando `tools/verify_sfx.py`. A tela de configurações com o slider e o botão de adicionar página foi inspecionada em captura offscreen.
+## Áudio
 
-- Nomes de vídeo e áudio, espaços, acentos, extensão preservada e idempotência.
-- Bloqueio de nome original ausente, colisão ignorando caixa, Proxies e escape de diretório.
-- Renomeação e reversão sem perda de conteúdo.
-- Falha no meio do lote e interrupção entre movimento e atualização do diário.
-- Bloqueio quando o arquivo muda desde a revisão.
-- Trava de instância e conflito externo de estado.
-- Manifesto excluindo mídias ignoradas/não atribuídas; comandos exatos de edição, Motion e Cortes.
-- Bloqueio de placeholder Windows antes de abrir conteúdo, simulado no teste.
-- Abertura e reabertura da interface com classificação persistida.
-- Monitor nativo com deduplicação e ausência de observação/envio por Exports.
-- Transferência pelo seletor mantendo a identidade da janela, abas, organizador e cartão; posição de rolagem, editor aberto e take recolhido preservados. Classificação confirmada no JSON e arquivos intactos. Cobertura também para ignorar, retirar do take, busca, filtro e campos de áudio.
+O teste que segurava o GIL da interface por 1,2 segundo falhou com SDL no mesmo processo: os canais não encerravam no prazo. A implementação final executa SDL em um processo separado, comunicado por comandos JSON pequenos. Removidos o mixer PCM Python e o callback QAudioSink da interface.
 
-## Revisão visual
+O mesmo teste agora confirma 12 canais simultâneos, todos encerrados durante a ocupação da interface, e início do próximo efeito sem espera adicional. O teste automatizado usa o driver SDL dummy, sem emitir áudio. Outro teste iniciou o serviço real via pythonw, confirmou o driver WASAPI, zero canais ocupados e encerramento com código zero. Isso verifica inicialização e independência da interface; a ausência perceptual do estalo e a intensidade do reverb precisam ser confirmadas nos fones/caixas do usuário.
 
-A interface nativa passou a usar a logo da central Jogos4Gamers, fundo azul escuro, cartões arredondados, ações roxas e indicadores verde-menta das referências fornecidas pelo usuário. A tabela foi substituída por cartões com detalhes expansíveis. As capturas de Organização, Edição e Motion/Cortes foram inspecionadas, incluindo janela de 1050 × 780 com editor aberto.
+Os WAVs preparados mantêm primeira/última amostra zero e pico de no máximo 55% da escala. Os arquivos baixados permanecem intactos. Há 64 canais; não há reinício do dispositivo por clique nem disputa do callback de áudio com o GIL da interface. O processamento dos arquivos ocorre somente na ferramenta de construção, nunca ao clicar.
 
-O teste de regressão falhou antes da correção porque a transferência substituía o widget central. Depois da correção, o mesmo cartão é realocado entre seções persistentes e o teste passa. A validação automatizada é offscreen; a confirmação perceptual no monitor do usuário deve ser feita após reabrir o aplicativo.
+## Configuração e navegação
 
-A interface foi renderizada em modo Qt offscreen e sua captura foi inspecionada. A medição abaixo é um smoke test, não um benchmark com a biblioteca real do usuário.
+- Substituição de variáveis personalizadas no texto e no destino; rejeição de nomes reservados e de marcadores desconhecidos antes de criar saídas.
+- Adição e renomeação de categorias preservando a associação do prompt.
+- Inclusão de variável no cursor e persistência de caminhos, categorias e ordem dos prompts ao reabrir.
+- Abas principais reordenáveis mantendo a navegação para a página correta e a seleção após redesenhar a interface.
+- Seções de configurações e abas de prompts reordenáveis; ordem aplicada ao salvar.
+- Exclusão confirmada/cancelada de prompts, sem reaparecimento após reiniciar.
+- Preview e salvamento sem efeitos de clique duplicados; volume zero sem comandos de reprodução.
 
-## Amostra de consumo
+## Regressões preservadas
 
-Processo isolado, janela 1500 × 900, projeto fictício com quatro pequenos arquivos, dois takes. O script bombeia eventos Qt a cada 50 ms; isso adiciona atividade à amostra ociosa. Nenhum Premiere, Claude ou processamento de mídia é incluído.
+Testes de nomes Unicode, colisões, Proxies, bloqueio de placeholders online, classificação persistida, manifesto, comandos de plugins, diário de renomeação, recuperação e reversão. Trava de projeto e proteção contra alteração externa continuam cobertas. Remover take preserva os arquivos e retorna as mídias à classificação. Fechar projeto libera a trava; remover recente apaga somente o atalho.
+
+Mover uma mídia entre takes preserva o cartão, o editor, a rolagem e a janela. O monitor legado permanece apenas em teste isolado, sem ser instanciado no aplicativo.
+
+## Amostra de recursos
+
+Smoke test sintético com quatro arquivos, dois takes e eventos Qt a cada 50 ms:
 
 | Medida | Resultado |
 | --- | --- |
-| Janela de observação ociosa | 10,05 s |
-| CPU ociosa, percentual de um núcleo | 0,467% |
-| Working set do processo | 57,18 MiB |
-| Abertura e classificação do projeto fictício | 0,422 s |
-| CPU consumida nessa abertura | 0,359 s |
+| Observação ociosa | 10,03 s |
+| CPU ociosa, percentual de um núcleo | 0,312% |
+| Working set da interface | 65,05 MiB |
+| Abertura do projeto fictício | 0,953 s |
 
-Reproduzir com `tools/verify_desktop.py`. O resultado varia com máquina, volume de arquivos, sincronização e plataforma Qt. Não mede custo de hidratação, renderização ou execução de plugins.
+A medição não inclui o processo separado de áudio; não representa o consumo total nem um benchmark com a biblioteca real. Reproduzir com `tools/verify_desktop.py`.
 
-## Validações ainda necessárias
+## Verificações ainda necessárias
 
-Uma saída real de cada plugin; importação da timeline no Premiere; exportações reais 16:9/9:16; Nextcloud com placeholders/bloqueios reais; suspensão/retomada do Windows; biblioteca grande; empacotamento e teste do executável independente.
+Audição no dispositivo do usuário; resultados reais dos plugins e importação no Premiere; exports 16:9/9:16; Nextcloud com placeholders reais; suspensão/retomada do Windows; bibliotecas grandes; empacotamento de executável independente.
+
+## Pacote Windows 1.0.0
+
+Gerados o executável portátil e ZIP Windows x64 com PyInstaller 6.22.3.
+O executável final foi executado fora da pasta do projeto, com dados temporários:
+interface com duas abas, quatro seções de configuração, sete SFX incluídos,
+serviço de áudio inicializado e encerrado, saída zero. Captura do editor de
+prompts inspecionada. ZIP com 217 entradas verificado sem erro de integridade.
+
+A suíte de 29 testes teve uma divergência na taxa de amostragem do efeito select,
+substituído por um arquivo a 48 kHz. O arquivo do usuário foi preservado;
+a validação passou a aceitar 44,1/48 kHz, extremidades próximas de zero e pico
+até 65%. Os dois testes de áudio passaram após esse ajuste; os outros 27 já
+haviam passado na execução completa. O SDL carrega o arquivo atualizado.

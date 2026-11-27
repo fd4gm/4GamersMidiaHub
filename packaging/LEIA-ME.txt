@@ -1,0 +1,17 @@
+﻿4Gamers Mídia Hub — versão 1.0.0 — Windows x64
+
+1. Extraia a pasta inteira do ZIP para um local permanente no computador.
+2. Abra 4GamersMidiaHub.exe com dois cliques.
+3. Para facilitar, clique com o botão direito no executável e crie um atalho.
+
+Não precisa instalar Python. Mantenha o executável de áudio e a pasta
+_internal junto do aplicativo principal. Não abra o executável Audio manualmente.
+
+Preferências: %APPDATA%\4GamersMidiaHub\settings.json
+Dados de cada projeto: pasta .4gamersmidiahub dentro do próprio projeto.
+As configurações da versão de desenvolvimento são reaproveitadas no mesmo usuário.
+
+Para atualizar, feche o aplicativo (inclusive na bandeja) e use a pasta completa
+da versão nova. Seus projetos e preferências ficam fora desta pasta.
+
+Esta versão é portátil, sem instalador e sem assinatura digital.

@@ -12,6 +12,28 @@ from midiahub.prompts import prepare
 
 
 class CoreTests(unittest.TestCase):
+    def test_custom_variables_in_prompt_and_output_path(self):
+        settings = Settings(self.root / 'settings.json')
+        settings.data['variables'] = {'biblioteca': str(self.root / 'library'), 'exports_gerais': str(self.root / 'exports')}
+        settings.data['templates']['Motion'] = '{biblioteca}\n{pasta_saida}\n{projeto}'
+        self.state['destinations']['Motion'] = '{exports_gerais}/Motion'
+        media = self.root / 'render.mp4'
+        media.write_bytes(b'media')
+        run = prepare(self.root, self.state, settings.data, 'Motion', [str(media)])
+        self.assertIn(str(self.root / 'library'), run['prompt'])
+        self.assertTrue((self.root / run['output']).is_relative_to(self.root / 'exports/Motion'))
+        settings.data['templates']['Motion'] = '{missing_variable}'
+        before = set((self.root / 'exports/Motion').iterdir())
+        with self.assertRaises(ValueError):
+            prepare(self.root, self.state, settings.data, 'Motion', [str(media)])
+        self.assertEqual(before, set((self.root / 'exports/Motion').iterdir()))
+
+    def test_variable_names_cannot_override_runtime_values(self):
+        from midiahub.prompt_variables import validate_variables
+        for variables in ({'projeto': 'override'}, {'nome com espaço': 'path'}, {'ok': ''}):
+            with self.subTest(variables=variables), self.assertRaises(ValueError):
+                validate_variables(variables)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / '26-11-25_Ads'
